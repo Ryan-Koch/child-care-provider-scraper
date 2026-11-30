@@ -35,6 +35,9 @@ SOURCES_SCRIPT="$(dirname "$0")/scripts/generate_sources.py"
 # refreshes the writable, bind-mounted webshare.env automatically at startup.
 REFRESH_PROXIES="${REFRESH_PROXIES:-false}"
 PROXY_SCRIPT="$(dirname "$0")/scripts/update_webshare_proxies.py"
+# Posts a "job started" message (with the state list) to the discord.env
+# webhook. Best-effort; a no-op when discord.env has no webhook_url.
+DISCORD_NOTIFY_SCRIPT="$(dirname "$0")/scripts/notify_discord.py"
 WEBSHARE_ENV="$(dirname "$0")/webshare.env"
 # Space-separated list of spiders that require a virtual display
 XVFB_SPIDERS="new_jersey rhode_island arizona wisconsin"
@@ -221,6 +224,20 @@ if [ "$REFRESH_PROXIES" = true ]; then
   fi
   echo "======================="
 fi
+
+# Announce the job on Discord. Best-effort: a missing webhook or a failed send
+# must never block the scrape.
+if [ ${#SPIDERS_TO_RUN[@]} -gt 0 ]; then
+  notify_states=$(printf '%s, ' "${SPIDERS_TO_RUN[@]}")
+  notify_states=${notify_states%, }
+else
+  notify_states="(none)"
+fi
+printf '%s\n' \
+  "**Scrape job started** ($(date -u '+%Y-%m-%d %H:%M UTC'))" \
+  "States (${#SPIDERS_TO_RUN[@]}): ${notify_states}" \
+  "Options: concurrency ${CONCURRENCY}, format ${FORMAT}, geocode ${GEOCODE}, upload ${UPLOAD}" |
+  python "$DISCORD_NOTIFY_SCRIPT" || echo "Discord start notification not sent; continuing."
 
 # Main
 echo "Starting spiders run..."
