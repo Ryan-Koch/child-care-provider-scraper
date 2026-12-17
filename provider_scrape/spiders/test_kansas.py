@@ -1,4 +1,5 @@
 import os
+import re
 import urllib.parse
 
 import pytest
@@ -8,6 +9,8 @@ from provider_scrape import normalization as norm
 from provider_scrape.items import InspectionItem, ProviderItem
 from provider_scrape.spiders.kansas import (
     COUNTY_CLIENTSTATE_FIELD,
+    MAX_SESSION_RESTARTS,
+    PAGINATION_PRIORITY,
     PROGRAM_TYPE_CLIENTSTATE_FIELD,
     SEARCH_URL,
     KansasSpider,
@@ -452,3 +455,158 @@ def test_zip5(raw, expected):
 )
 def test_kansas_facility_category_mapping(provider_type, category):
     assert norm.facility_category_from_type(provider_type) == category
+
+
+# --------------------------------------------------------------------------- #
+# Session-loss recovery (expired ASP.NET session -> Next 500s for good)
+# --------------------------------------------------------------------------- #
+
+
+def _pagination_failure(county, page, resume_page=None, status=500, body=b"Server Error"):
+    """A Failure as Scrapy hands it to the errback after retries run out."""
+    from scrapy.http import TextResponse
+    from scrapy.spidermiddlewares.httperror import HttpError
+    from twisted.python.failure import Failure
+
+    meta = {"cookiejar": county, "county": county, "page": page}
+    if resume_page:
+        meta["resume_page"] = resume_page
+    request = Request(SEARCH_URL, meta=meta)
+    response = TextResponse(SEARCH_URL, status=status, body=body, request=request)
+    failure = Failure(HttpError(response, "Ignoring non-200 response"))
+    failure.request = request
+    return failure
+
+
+def test_next_request_outranks_details_and_has_errback(spider):
+    response = _response("ks_results_page.html", meta={"county": "Crawford", "page": 1})
+    mints, nexts = split_requests(list(spider.parse_results(response)))
+    assert nexts[0].priority == PAGINATION_PRIORITY
+    assert nexts[0].errback == spider._pagination_failed
+    assert all(m.priority < PAGINATION_PRIORITY for m in mints)
+
+
+def test_initial_searches_have_errback(spider):
+    requests = list(spider.parse_counties(_response("ks_search_page.html")))
+    assert all(r.errback == spider._pagination_failed for r in requests)
+
+
+def test_pagination_failure_restarts_county_in_fresh_session(spider):
+    spider.county_running_total["Riley"] = 30
+    out = list(spider._pagination_failed(_pagination_failure("Riley", 4)))
+
+    assert len(out) == 1
+    restart = out[0]
+    assert restart.method == "GET"
+    assert restart.url == SEARCH_URL
+    assert restart.meta["cookiejar"] not in ("Riley",)  # brand-new session
+    assert restart.meta["county"] == "Riley"
+    assert restart.meta["resume_page"] == 4
+    assert restart.priority == PAGINATION_PRIORITY
+    assert spider.county_restarts["Riley"] == 1
+
+
+def test_restart_search_posts_search_in_new_jar(spider):
+    response = _response(
+        "ks_search_page.html",
+        meta={"cookiejar": "Riley#restart1", "county": "Riley", "page": 1, "resume_page": 4},
+    )
+    (search,) = list(spider._restart_search(response))
+    formdata = _formdata(search)
+    assert formdata["ctl00$ContentPlaceHolder1$searchBtn"] == "Search"
+    assert '"value": "Riley"' in formdata[COUNTY_CLIENTSTATE_FIELD]
+    assert search.meta["cookiejar"] == "Riley#restart1"
+    assert search.meta["page"] == 1
+    assert search.meta["resume_page"] == 4
+    assert search.callback == spider.parse_results
+
+
+def test_replay_pages_skip_seen_rows_without_counting_duplicates(spider):
+    # Original session processed page 1, then died on page 2.
+    first = _response("ks_results_page.html", meta={"county": "Crawford", "page": 1})
+    list(spider.parse_results(first))
+    total_before = spider.county_running_total["Crawford"]
+
+    # Restarted session replays page 1: nothing new to mint, no duplicate
+    # rows counted, but it must still chain Next toward the failed page.
+    replay = _response(
+        "ks_results_page.html",
+        meta={"cookiejar": "Crawford#restart1", "county": "Crawford", "page": 1, "resume_page": 2},
+    )
+    mints, nexts = split_requests(list(spider.parse_results(replay)))
+    assert mints == []
+    assert spider.duplicate_rows == 0
+    assert spider.county_running_total["Crawford"] == total_before
+    assert len(nexts) == 1
+    assert nexts[0].meta["cookiejar"] == "Crawford#restart1"
+    assert nexts[0].meta["page"] == 2
+    assert nexts[0].meta["resume_page"] == 2
+
+
+def test_replay_page_mints_rows_that_shifted_in(spider):
+    replay = _response(
+        "ks_results_page.html",
+        meta={"cookiejar": "Crawford#restart1", "county": "Crawford", "page": 1, "resume_page": 3},
+    )
+    mints, _ = split_requests(list(spider.parse_results(replay)))
+    assert len(mints) == 10  # never seen in the dead session -> still captured
+
+
+def test_failure_during_replay_keeps_original_resume_page(spider):
+    spider.county_restarts["Riley"] = 1
+    (restart,) = list(spider._pagination_failed(_pagination_failure("Riley", 2, resume_page=4)))
+    assert restart.meta["resume_page"] == 4
+    assert spider.county_restarts["Riley"] == 2
+
+
+def test_gives_up_loudly_after_max_restarts(spider, caplog):
+    spider.county_running_total["Riley"] = 30
+    spider.county_restarts["Riley"] = MAX_SESSION_RESTARTS
+    out = list(spider._pagination_failed(_pagination_failure("Riley", 4)))
+    assert out == []
+    assert "Riley" in spider.county_failed
+    assert "Retryable Error" in caplog.text
+    assert "TRUNCATED" in caplog.text
+
+
+def test_closed_flags_unfinished_counties_as_retryable(spider, caplog):
+    spider.county_running_total = {"Crawford": 58, "Riley": 30}
+    spider.county_final_pages = {"Crawford": 6}
+    spider.closed("finished")
+    assert "Retryable Error" in caplog.text
+    assert "Riley (30 rows)" in caplog.text
+    assert "Crawford (" not in caplog.text
+
+
+def test_closed_quiet_when_every_county_finished(spider, caplog):
+    spider.county_running_total = {"Crawford": 58}
+    spider.county_final_pages = {"Crawford": 6}
+    spider.closed("finished")
+    assert "Retryable Error" not in caplog.text
+
+
+def test_full_page_without_next_button_ends_county(spider):
+    # A county with exactly 10 facilities renders NO nextBtn; posting Next
+    # anyway 500s on event validation (live: Sherman, Grant, ...).
+    with open(os.path.join(FIXTURES, "ks_results_page.html"), "rb") as fh:
+        body = fh.read()
+    body = re.sub(rb'<button[^>]*id="ctl00_ContentPlaceHolder1_nextBtn"[^>]*>.*?</button>', b"", body, flags=re.S)
+    assert b'id="ctl00_ContentPlaceHolder1_nextBtn"' not in body
+    req = Request(SEARCH_URL, meta={"county": "Sherman", "page": 1})
+    response = HtmlResponse(url=SEARCH_URL, body=body, encoding="utf-8", request=req)
+
+    mints, nexts = split_requests(list(spider.parse_results(response)))
+    assert len(mints) == 10
+    assert nexts == []
+    assert spider.county_final_pages["Sherman"] == 1
+
+
+def test_event_validation_500_ends_county_without_restart(spider, caplog):
+    spider.county_running_total["Sherman"] = 10
+    body = b"<title>Invalid postback or callback argument.  Event validation is enabled</title>"
+    out = list(spider._pagination_failed(_pagination_failure("Sherman", 2, body=body)))
+    assert out == []
+    assert "Sherman" not in spider.county_restarts
+    assert spider.county_final_pages["Sherman"] == 1
+    spider.closed("finished")
+    assert "Retryable Error" not in caplog.text
