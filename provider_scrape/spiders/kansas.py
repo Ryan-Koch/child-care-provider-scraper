@@ -27,7 +27,11 @@ Three phases, only two callbacks do real work:
   ``parse_results`` parses one results page (10 rows/page): every row mints a
   detail request (fully concurrent, ``dont_merge_cookies`` -- minting is
   stateless, see Sec 2.4) and, if the page was full, chains the next page
-  postback sequentially. ``parse_detail`` renders one ``ProviderItem`` from
+  postback sequentially (at ``PAGINATION_PRIORITY``, so a county's session
+  never idles past its ~20-minute timeout behind the detail fan-out; a
+  pagination request that still fails for good restarts the county in a fresh
+  session and replays to the failed page -- see ``_pagination_failed``).
+  ``parse_detail`` renders one ``ProviderItem`` from
   the stable detail spans plus the listing row carried in ``meta`` (the
   listing is the only source for city/zip/county on the ~38% of facilities
   that suppress their address -- Sec 5.4).
@@ -47,6 +51,34 @@ PAGE_SIZE = 10
 # 72 (Johnson). Set too low, this silently truncates the biggest counties with
 # no error of any kind -- that is exactly the failure mode this guards.
 MAX_PAGES = 300
+
+# Scheduler priority for a county's Next postbacks (and session restarts).
+# The ASP.NET session -- which holds the paging offset (Sec 5.1) -- expires
+# after ~20 idle minutes (verified live: a Next after 600s works, after 1260s
+# it 500s). At default priority Scrapy's LIFO queue buries a county's Next
+# under every other county's detail fan-out; with the server slow (~10
+# pages/min) page-to-page gaps of ~15 min were measured, so a slower night
+# crosses 20 min and the county silently truncates. Pagination outranks
+# detail minting so each county pages straight through. Initial searches stay
+# at default priority on purpose: counties then start roughly one at a time
+# and finish paging quickly, keeping few sessions open at once.
+PAGINATION_PRIORITY = 100
+
+# Fresh-session restarts allowed per county after a Next/search fails for
+# good (retries exhausted -- in practice an expired or wiped session, which
+# 500s with a NullReferenceException on every retry).
+MAX_SESSION_RESTARTS = 3
+
+# A county with EXACTLY one full page (10 rows) renders no nextBtn at all, and
+# posting Next anyway 500s with ASP.NET event validation's ArgumentException
+# (verified live: Sherman, Grant, Pawnee, Linn, Kingman). Multi-page counties
+# that end on a full page are unaffected -- their Next past the end returns a
+# normal 0-row page (Thomas, Marshall, Crawford...).
+NEXT_BUTTON_SEL = "#ctl00_ContentPlaceHolder1_nextBtn"
+EVENT_VALIDATION_ERROR = "Invalid postback or callback argument"
+
+# Marker run_spiders.sh greps for to re-run the whole spider.
+RETRYABLE_ERROR = "Retryable Error"
 
 # 106 counties expected (105 Kansas counties + "Out of state"); warn (not
 # error -- KDHE could plausibly add/rename one) if a scrape finds far fewer.
@@ -246,6 +278,8 @@ class KansasSpider(scrapy.Spider):
         self.duplicate_rows = 0  # in-source duplicate rows skipped (Sec 5.6)
         self.county_running_total = {}
         self.county_final_pages = {}
+        self.county_restarts = {}  # county -> fresh-session restarts used
+        self.county_failed = set()  # counties whose pagination was abandoned
 
     # ------------------------------------------------------------------ #
     # Phase 1 -- county enumeration + search
@@ -283,6 +317,7 @@ class KansasSpider(scrapy.Spider):
                 # corrupt each other's paging offset (Sec 5.1).
                 meta={"cookiejar": county, "county": county, "page": 1},
                 dont_filter=True,
+                errback=self._pagination_failed,
             )
 
     # ------------------------------------------------------------------ #
@@ -331,7 +366,35 @@ class KansasSpider(scrapy.Spider):
     def parse_results(self, response):
         county = response.meta["county"]
         page = response.meta["page"]
+        cookiejar = response.meta.get("cookiejar", county)
+        resume_page = response.meta.get("resume_page")
         rows = self._parse_rows(response)
+
+        if resume_page and page < resume_page:
+            # Replaying a restarted county back up to the page that failed:
+            # these pages were already processed in the dead session. Mint
+            # only tokens never seen (in case the listing shifted between
+            # sessions); nothing here is an in-source duplicate.
+            fresh = [row for row in rows if row["token"] not in self.seen]
+            self.county_running_total[county] = self.county_running_total.get(county, 0) + len(fresh)
+            self.logger.info(
+                "Kansas: %s replay page %d/%d -> %d rows, %d not yet seen",
+                county,
+                page,
+                resume_page - 1,
+                len(rows),
+                len(fresh),
+            )
+            for row in fresh:
+                self.seen.add(row["token"])
+                yield self._mint_request(response, row)
+        else:
+            yield from self._process_rows(response, county, page, rows)
+
+        # The stop rule always sees the RAW row count (Sec 5.2/5.6).
+        yield from self._chain_next(response, county, page, cookiejar, resume_page, rows)
+
+    def _process_rows(self, response, county, page, rows):
         self.county_running_total[county] = self.county_running_total.get(county, 0) + len(rows)
         self.logger.info(
             "Kansas: %s page %d -> %d rows (running total %d)",
@@ -344,13 +407,15 @@ class KansasSpider(scrapy.Spider):
         for row in rows:
             if row["token"] in self.seen:
                 # The source itself repeats ~68 rows verbatim (Sec 5.6). Skip
-                # the duplicate but keep it in the raw row count used below --
-                # the page-size stop rule must never see the deduped count.
+                # the duplicate but keep it in the raw row count _chain_next
+                # sees -- the page-size stop rule must never see the deduped
+                # count.
                 self.duplicate_rows += 1
                 continue
             self.seen.add(row["token"])
             yield self._mint_request(response, row)
 
+    def _chain_next(self, response, county, page, cookiejar, resume_page, rows):
         if len(rows) >= PAGE_SIZE:
             if page >= MAX_PAGES:
                 self.logger.error(
@@ -362,15 +427,140 @@ class KansasSpider(scrapy.Spider):
                 )
                 self.county_final_pages[county] = page
                 return
+            if not response.css(NEXT_BUTTON_SEL):
+                # Not a guess from button STATE (never trusted, Sec 5.2): the
+                # control isn't rendered at all, so the server would reject a
+                # Next postback outright. Seen on single-full-page counties.
+                self.logger.info(
+                    "Kansas: %s page %d is full but renders no Next button -- county complete",
+                    county,
+                    page,
+                )
+                self.county_final_pages[county] = page
+                return
+            meta = {"cookiejar": cookiejar, "county": county, "page": page + 1}
+            if resume_page:
+                meta["resume_page"] = resume_page
             yield scrapy.FormRequest(
                 response.url,
                 formdata=_next_formdata(response),
                 callback=self.parse_results,
+                errback=self._pagination_failed,
                 dont_filter=True,
-                meta={"cookiejar": county, "county": county, "page": page + 1},
+                priority=PAGINATION_PRIORITY,
+                meta=meta,
             )
         else:
+            if resume_page and page < resume_page - 1:
+                # A restarted session ran out of rows BEFORE reaching the page
+                # that failed -- the county shrank between sessions. Not an
+                # error by itself (everything still listed was captured), but
+                # worth surfacing.
+                self.logger.warning(
+                    "Kansas: %s restarted session ended at page %d, before the failed page %d",
+                    county,
+                    page,
+                    resume_page,
+                )
             self.county_final_pages[county] = page
+
+    # ------------------------------------------------------------------ #
+    # Session-loss recovery
+    # ------------------------------------------------------------------ #
+
+    def _pagination_failed(self, failure):
+        """Errback for a county's search/Next once retries are exhausted.
+
+        The usual cause is a dead ASP.NET session (idle >20 min, or the app
+        pool recycled): every retry carries the same dead cookie and 500s
+        with a NullReferenceException, so retrying cannot help. Instead start
+        the county over in a brand-new cookiejar and replay up to the page
+        that failed (``parse_results`` skips what was already minted). Gives
+        up loudly -- with the run_spiders.sh retry marker -- after
+        ``MAX_SESSION_RESTARTS``.
+        """
+        request = failure.request
+        county = request.meta["county"]
+        page = request.meta.get("page", 1)
+        resume_page = max(page, request.meta.get("resume_page") or 0)
+        error_response = getattr(failure.value, "response", None)
+        status = getattr(error_response, "status", None)
+        reason = f"HTTP {status}" if status else repr(failure.value)
+
+        if page > 1 and error_response is not None and EVENT_VALIDATION_ERROR in error_response.text:
+            # The server rejected the Next button itself (it wasn't rendered
+            # on the previous page) -- deterministic, so a fresh session
+            # can't help. That only happens when the previous page was the
+            # last one; treat it as the county's end.
+            self.logger.warning(
+                "Kansas: %s Next to page %d rejected by event validation -- treating page %d as the county's last page",
+                county,
+                page,
+                page - 1,
+            )
+            self.county_final_pages[county] = page - 1
+            return
+
+        attempt = self.county_restarts.get(county, 0) + 1
+        if attempt > MAX_SESSION_RESTARTS:
+            self.county_failed.add(county)
+            self.logger.error(
+                "%s: Kansas: %s pagination failed at page %d (%s) after %d "
+                "fresh-session restarts -- county is TRUNCATED at %d rows",
+                RETRYABLE_ERROR,
+                county,
+                resume_page,
+                reason,
+                MAX_SESSION_RESTARTS,
+                self.county_running_total.get(county, 0),
+            )
+            return
+        self.county_restarts[county] = attempt
+        self.logger.warning(
+            "Kansas: %s pagination failed at page %d (%s) -- restarting in a "
+            "fresh session (restart %d/%d) and replaying to page %d",
+            county,
+            resume_page,
+            reason,
+            attempt,
+            MAX_SESSION_RESTARTS,
+            resume_page,
+        )
+        crawler = getattr(self, "crawler", None)
+        if crawler is not None:
+            crawler.stats.inc_value("kansas/session_restarts")
+        # Fresh GET first, in the new cookiejar: a current viewstate and a
+        # new ASP.NET_SessionId, exactly like the initial bootstrap.
+        yield scrapy.Request(
+            SEARCH_URL,
+            callback=self._restart_search,
+            errback=self._pagination_failed,
+            dont_filter=True,
+            priority=PAGINATION_PRIORITY,
+            meta={
+                "cookiejar": f"{county}#restart{attempt}",
+                "county": county,
+                "page": 1,
+                "resume_page": resume_page,
+            },
+        )
+
+    def _restart_search(self, response):
+        county = response.meta["county"]
+        yield scrapy.FormRequest(
+            SEARCH_URL,
+            formdata=_search_formdata(response, county),
+            callback=self.parse_results,
+            errback=self._pagination_failed,
+            dont_filter=True,
+            priority=PAGINATION_PRIORITY,
+            meta={
+                "cookiejar": response.meta["cookiejar"],
+                "county": county,
+                "page": 1,
+                "resume_page": response.meta["resume_page"],
+            },
+        )
 
     def _mint_request(self, response, row):
         """POST the SearchLink token; the 302 -> GET is one round trip.
@@ -683,8 +873,21 @@ class KansasSpider(scrapy.Spider):
         )
         for county in sorted(self.county_running_total):
             self.logger.info(
-                "Kansas: county summary -- %s: %d rows across %s page(s)",
+                "Kansas: county summary -- %s: %d rows across %s page(s)%s",
                 county,
                 self.county_running_total[county],
                 self.county_final_pages.get(county, "?"),
+                f" after {self.county_restarts[county]} session restart(s)" if county in self.county_restarts else "",
+            )
+        # Every queued county must end on a short page (or the MAX_PAGES
+        # valve). One that never did stopped mid-pagination -- the silent
+        # ~40%-short runs this guards against. Flag it with the marker
+        # run_spiders.sh retries on, so a truncated file is never accepted.
+        truncated = sorted(c for c in self.county_running_total if c not in self.county_final_pages)
+        if truncated:
+            self.logger.error(
+                "%s: Kansas: %d county/counties never finished paginating and are TRUNCATED: %s",
+                RETRYABLE_ERROR,
+                len(truncated),
+                ", ".join(f"{c} ({self.county_running_total[c]} rows)" for c in truncated),
             )
